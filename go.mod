@@ -1,9 +1,9 @@
-module github.com/dicebear/dicebear-go/v10
+module github.com/dicebear/dicebear-go/v11
 
 go 1.23
 
 require (
-	github.com/dicebear/schema v1.6.2
+	github.com/dicebear/schema/v3 v3.2.1
 	github.com/santhosh-tekuri/jsonschema/v6 v6.0.2
 )
 
