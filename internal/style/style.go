@@ -8,7 +8,8 @@ import (
 	"fmt"
 	"sort"
 
-	"github.com/dicebear/dicebear-go/v11/internal/validate"
+	"github.com/dicebear/dicebear-go/v10/internal/errs"
+	"github.com/dicebear/dicebear-go/v10/internal/validate"
 )
 
 // definition is the raw, deserialized style definition.
@@ -24,37 +25,26 @@ type definition struct {
 }
 
 // Style is a validated, decomposed wrapper around a style definition. New runs
-// validate.Style (the JSON Schema plus the alias, hides, component cycle and
-// keyframe order checks), then flattens component aliases so the resolver and
-// renderer can treat every entry uniformly.
+// the JSON Schema validator and the alias cross-reference check, then flattens
+// component aliases so the resolver and renderer can treat every entry
+// uniformly.
 type Style struct {
-	id             string
-	schema         string
-	comment        string
-	meta           *Meta
-	attributes     AttrList
-	canvas         Canvas
-	components     map[string]*Component
-	hiders         map[string][]Hider
-	colors         map[string]ColorDef
-	hasAnimations  bool
-	animationNames []string
+	id         string
+	schema     string
+	comment    string
+	meta       *Meta
+	attributes AttrList
+	canvas     Canvas
+	components map[string]*Component
+	colors     map[string]ColorDef
 }
 
 // New parses and validates a style definition from its JSON bytes.
 func New(definitionJSON []byte) (*Style, error) {
-	if err := validate.Style(definitionJSON); err != nil {
+	if err := validate.Definition(definitionJSON); err != nil {
 		return nil, err
 	}
 
-	return NewUnvalidated(definitionJSON)
-}
-
-// NewUnvalidated parses a style definition without validating it, the way the
-// lite entry of the JS port trusts its input. Only tests use it, to reach the
-// resolver guards that a validated definition never trips. Invalid input may
-// render wrongly or not at all.
-func NewUnvalidated(definitionJSON []byte) (*Style, error) {
 	var def definition
 	if err := json.Unmarshal(definitionJSON, &def); err != nil {
 		return nil, err
@@ -65,20 +55,19 @@ func NewUnvalidated(definitionJSON []byte) (*Style, error) {
 		return nil, err
 	}
 
-	components := flattenComponents(bases, aliases)
+	if err := validateAliases(bases, aliases); err != nil {
+		return nil, err
+	}
 
 	return &Style{
-		id:             def.ID,
-		schema:         def.Schema,
-		comment:        def.Comment,
-		meta:           def.Meta,
-		attributes:     def.Attributes,
-		canvas:         def.Canvas,
-		components:     components,
-		hiders:         computeHiders(components),
-		colors:         def.Colors,
-		hasAnimations:  computeHasAnimations(&def.Canvas, bases),
-		animationNames: computeAnimationNames(&def.Canvas, bases),
+		id:         def.ID,
+		schema:     def.Schema,
+		comment:    def.Comment,
+		meta:       def.Meta,
+		attributes: def.Attributes,
+		canvas:     def.Canvas,
+		components: flattenComponents(bases, aliases),
+		colors:     def.Colors,
 	}, nil
 }
 
@@ -103,108 +92,42 @@ func (s *Style) Meta() *Meta { return s.meta }
 // Components returns the flattened name → component map.
 func (s *Style) Components() map[string]*Component { return s.components }
 
-// HidersOf returns the components that can hide the given one, each with the
-// names of its variants that do, sorted by component name. A variant hides
-// what its hides list names. The name of a base component reaches its aliases
-// too, the name of an alias reaches only that alias. Aliases of a hiding
-// component hide as well, since they share its variants. Callers must not
-// mutate the returned slice.
-func (s *Style) HidersOf(name string) []Hider { return s.hiders[name] }
-
 // Colors returns the name → color-definition map.
 func (s *Style) Colors() map[string]ColorDef { return s.colors }
 
-// HasAnimations reports whether any element in the definition carries
-// declarative animations. Computed once at load. Consumed by the options
-// descriptor to advertise the animation options only where they have an
-// effect.
-func (s *Style) HasAnimations() bool { return s.hasAnimations }
+// validateAliases verifies that every extends references an existing, non-alias
+// component — a cross-key constraint the JSON Schema cannot express.
+func validateAliases(bases map[string]*componentData, aliases map[string]string) error {
+	names := make([]string, 0, len(aliases))
+	for name := range aliases {
+		names = append(names, name)
+	}
+	sort.Strings(names) // deterministic error order
 
-// AnimationNames returns the sorted distinct names of the definition's
-// animation timelines, possibly empty. Computed once at load. Consumed by the
-// options descriptor so tooling can offer a switch, a speed and a delay per
-// animation name. Sorted so every port reports the same order regardless of
-// how it walks the definition. Callers must not mutate the returned slice.
-func (s *Style) AnimationNames() []string { return s.animationNames }
+	var details []string
+	for _, name := range names {
+		target := aliases[name]
 
-// computeHasAnimations reports whether any element in the definition carries
-// animations. Eager where the JS port is lazy: computing it at load keeps
-// Style free of mutable state, so instances stay safe to share.
-func computeHasAnimations(canvas *Canvas, bases map[string]*componentData) bool {
-	found := false
-
-	visitElements(canvas, bases, func(el *Element, _ string) {
-		if len(el.Animations) > 0 {
-			found = true
+		if _, isBase := bases[target]; isBase {
+			continue
 		}
-	})
 
-	return found
-}
-
-// computeAnimationNames collects the sorted distinct names of the definition's
-// animation timelines. Eager like computeHasAnimations, so Style stays free of
-// mutable state. The result is never nil — the descriptor serializes it as a
-// JSON array even when no timeline is named.
-func computeAnimationNames(canvas *Canvas, bases map[string]*componentData) []string {
-	seen := map[string]struct{}{}
-	names := make([]string, 0)
-
-	visitElements(canvas, bases, func(el *Element, _ string) {
-		for i := range el.Animations {
-			name := el.Animations[i].Name
-			if name == "" {
-				continue
-			}
-			if _, ok := seen[name]; !ok {
-				seen[name] = struct{}{}
-				names = append(names, name)
-			}
+		if _, isAlias := aliases[target]; isAlias {
+			details = append(details, fmt.Sprintf(
+				"/components/%s/extends references alias \"%s\" — alias chains are not allowed",
+				name, target,
+			))
+			continue
 		}
-	})
 
-	sort.Strings(names)
-	return names
-}
-
-// visitElements walks every element in the definition — the canvas tree and
-// every non-alias component variant tree — and invokes visit with the element
-// and its JSON pointer path. Component and variant maps are walked in sorted
-// name order (deterministic order).
-func visitElements(canvas *Canvas, bases map[string]*componentData, visit func(el *Element, path string)) {
-	var walk func(elements []Element, path string)
-	walk = func(elements []Element, path string) {
-		for i := range elements {
-			el := &elements[i]
-			elementPath := fmt.Sprintf("%s/%d", path, i)
-
-			visit(el, elementPath)
-
-			if len(el.Children) > 0 {
-				walk(el.Children, elementPath+"/children")
-			}
-		}
+		details = append(details, fmt.Sprintf(
+			"/components/%s/extends references unknown component \"%s\"",
+			name, target,
+		))
 	}
 
-	walk(canvas.Elements, "/canvas/elements")
-
-	for _, name := range sortedKeys(bases) {
-		component := bases[name]
-		for _, variantName := range sortedKeys(component.Variants) {
-			walk(
-				component.Variants[variantName].Elements,
-				fmt.Sprintf("/components/%s/variants/%s/elements", name, variantName),
-			)
-		}
+	if len(details) > 0 {
+		return &errs.ValidationError{Subject: "style definition", Details: details}
 	}
-}
-
-// sortedKeys returns a map's keys in sorted order.
-func sortedKeys[V any](m map[string]V) []string {
-	keys := make([]string, 0, len(m))
-	for k := range m {
-		keys = append(keys, k)
-	}
-	sort.Strings(keys)
-	return keys
+	return nil
 }
