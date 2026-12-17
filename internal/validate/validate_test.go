@@ -2,7 +2,6 @@ package validate
 
 import (
 	"encoding/json"
-	"strings"
 	"testing"
 )
 
@@ -54,7 +53,7 @@ func TestSeparatorsKeepInjectionPayloadsOut(t *testing.T) {
 			"javascript" + s + ":alert(1)",
 			"url" + s + "(" + s + "https://evil.example)",
 		} {
-			if err := Style(definitionWithFill(t, value)); err == nil {
+			if err := Definition(definitionWithFill(t, value)); err == nil {
 				t.Errorf("fill %q was accepted, want rejected", value)
 			}
 		}
@@ -69,7 +68,7 @@ func TestPayloadsHeldTogetherByOtherCharactersStayAccepted(t *testing.T) {
 			"javascript" + s + ":alert(1)",
 			"url" + s + "(" + s + "https://evil.example)",
 		} {
-			if err := Style(definitionWithFill(t, value)); err != nil {
+			if err := Definition(definitionWithFill(t, value)); err != nil {
 				t.Errorf("fill %q with U+%04X was rejected, want accepted: %v", value, sep, err)
 			}
 		}
@@ -85,7 +84,7 @@ func TestLocalPaintServerReferencesStayAccepted(t *testing.T) {
 	}
 
 	for _, value := range values {
-		if err := Style(definitionWithFill(t, value)); err != nil {
+		if err := Definition(definitionWithFill(t, value)); err != nil {
 			t.Errorf("fill %q was rejected, want accepted: %v", value, err)
 		}
 	}
@@ -98,42 +97,8 @@ func TestReferencesOpeningOnANonSeparatorAreRejected(t *testing.T) {
 	for _, sep := range nonSeparators {
 		value := "url(" + string(sep) + "#local)"
 
-		if err := Style(definitionWithFill(t, value)); err == nil {
+		if err := Definition(definitionWithFill(t, value)); err == nil {
 			t.Errorf("fill %q with U+%04X was accepted, want rejected", value, sep)
-		}
-	}
-}
-
-func nestJSON(levels int, leaf string) string {
-	return strings.Repeat("[", levels) + leaf + strings.Repeat("]", levels)
-}
-
-// The value itself is level 1: an object holding 63 arrays reaches level 64.
-func TestExceedsMaxDepthCountsTheValueAsTheFirstLevel(t *testing.T) {
-	if exceedsMaxDepth([]byte(`{"seed":` + nestJSON(MaxDepth-1, `"x"`) + `}`)) {
-		t.Error("64 levels exceed the limit")
-	}
-
-	if !exceedsMaxDepth([]byte(`{"seed":` + nestJSON(MaxDepth, `"x"`) + `}`)) {
-		t.Error("65 levels do not exceed the limit")
-	}
-}
-
-// Brackets inside strings, escaped quotes included, are text, not nesting.
-func TestExceedsMaxDepthIgnoresBracketsInStrings(t *testing.T) {
-	text := `"` + strings.Repeat(`[{\"`, 100) + `"`
-
-	if exceedsMaxDepth([]byte(`{"seed":` + text + `}`)) {
-		t.Error("brackets in a string counted as nesting")
-	}
-}
-
-func TestDeepNestingIsInvalid(t *testing.T) {
-	for _, check := range []func([]byte) error{Options, Style} {
-		err := check([]byte(`{"seed":` + nestJSON(5000, `"x"`) + `}`))
-
-		if err == nil || !strings.Contains(err.Error(), "nesting is deeper") {
-			t.Errorf("got %v, want the nesting error", err)
 		}
 	}
 }

@@ -3,7 +3,7 @@ package render
 import (
 	"strings"
 
-	"github.com/dicebear/dicebear-go/v11/internal/prng"
+	"github.com/dicebear/dicebear-go/v10/internal/prng"
 )
 
 // tagFilterToken is a parsed `tags` filter token. options.tags decodes each raw
@@ -88,62 +88,6 @@ func (o *options) borderRadius() *prng.Range { v, _ := o.get("borderRadius"); re
 func (o *options) rotate() *prng.Range       { v, _ := o.get("rotate"); return toRange(v) }
 func (o *options) translateX() *prng.Range   { v, _ := o.get("translateX"); return toRange(v) }
 func (o *options) translateY() *prng.Range   { v, _ := o.get("translateY"); return toRange(v) }
-
-// animation returns the global animation switch, or nil when unset.
-func (o *options) animation() *bool {
-	if v, ok := o.get("animation"); ok {
-		if b, ok := v.(bool); ok {
-			return &b
-		}
-	}
-	return nil
-}
-
-// animationFor returns the ${name}Animation switch for one animation name,
-// or (false, false) when unset.
-func (o *options) animationFor(name string) (bool, bool) {
-	if v, ok := o.get(name + "Animation"); ok {
-		if b, ok := v.(bool); ok {
-			return b, true
-		}
-	}
-	return false, false
-}
-
-func (o *options) animationSpeed() *prng.Range {
-	v, _ := o.get("animationSpeed")
-	return toRange(v)
-}
-
-// animationSpeedFor returns the ${name}AnimationSpeed option for one
-// animation name as a range, or nil when unset.
-func (o *options) animationSpeedFor(name string) *prng.Range {
-	v, _ := o.get(name + "AnimationSpeed")
-	return toRange(v)
-}
-
-func (o *options) animationDelay() *prng.Range {
-	v, _ := o.get("animationDelay")
-	return toRange(v)
-}
-
-// animationDelayFor returns the ${name}AnimationDelay option for one
-// animation name as a range, or nil when unset.
-func (o *options) animationDelayFor(name string) *prng.Range {
-	v, _ := o.get(name + "AnimationDelay")
-	return toRange(v)
-}
-
-// animationRespectReducedMotion returns the reduced motion switch, or nil when
-// unset.
-func (o *options) animationRespectReducedMotion() *bool {
-	if v, ok := o.get("animationRespectReducedMotion"); ok {
-		if b, ok := v.(bool); ok {
-			return &b
-		}
-	}
-	return nil
-}
 
 // tags returns the global `tags` filter as parsed tokens, or an empty slice when
 // unset. Each raw token (`category` / `category:value`, optionally `!`-prefixed
