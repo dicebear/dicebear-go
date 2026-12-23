@@ -1,7 +1,7 @@
 <h1><img src="https://www.dicebear.com/logo-readme.svg" width="28" /> DiceBear Core (Go)</h1>
 
-[![stars](https://www.dicebear.com/badges/stars.svg)](https://github.com/dicebear/dicebear/stargazers)
-[![license](https://www.dicebear.com/badges/license.svg)](https://github.com/dicebear/dicebear/blob/10.x/LICENSE)
+[![stars](https://www.dicebear.com/badges/stars.svg?v=1)](https://github.com/dicebear/dicebear/stargazers)
+[![license](https://www.dicebear.com/badges/license.svg?v=1)](https://github.com/dicebear/dicebear/blob/11.x/LICENSE)
 
 Go implementation of the DiceBear avatar library. Generates deterministic SVG
 avatars from style definitions and a seed string.
@@ -11,12 +11,13 @@ PRNG and rendering pipeline, producing identical SVG output for the same seed,
 style, and options, regardless of the language used.
 
 [Playground](https://www.dicebear.com/playground) |
-[Documentation](https://www.dicebear.com/how-to-use/go-library/)
+[Documentation](https://www.dicebear.com/integrations/go/)
 
 ## Installation
 
 ```sh
-go get github.com/dicebear/dicebear-go/v10
+go get github.com/dicebear/dicebear-go/v11
+go get github.com/dicebear/styles/v11
 ```
 
 Requires Go 1.23 or newer.
@@ -25,8 +26,8 @@ Requires Go 1.23 or newer.
 
 ```go
 import (
-	dicebear "github.com/dicebear/dicebear-go/v10"
-	"github.com/dicebear/styles/v10"
+	dicebear "github.com/dicebear/dicebear-go/v11"
+	"github.com/dicebear/styles/v11"
 )
 
 // From a style definition (raw JSON, e.g. the pure-data styles module)

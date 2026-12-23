@@ -1,12 +1,13 @@
 package render
 
 import (
+	"slices"
 	"sort"
 
-	"github.com/dicebear/dicebear-go/v10/color"
-	"github.com/dicebear/dicebear-go/v10/internal/errs"
-	"github.com/dicebear/dicebear-go/v10/internal/prng"
-	"github.com/dicebear/dicebear-go/v10/internal/style"
+	"github.com/dicebear/dicebear-go/v11/internal/color"
+	"github.com/dicebear/dicebear-go/v11/internal/errs"
+	"github.com/dicebear/dicebear-go/v11/internal/prng"
+	"github.com/dicebear/dicebear-go/v11/internal/style"
 )
 
 // resolver derives every deterministic value for an avatar from the style, the
@@ -16,12 +17,14 @@ import (
 // the public Avatar.JSON returns. The raw seed is deliberately excluded. The
 // PRNG is key-based and order-independent, so the snapshot doubles as the memo
 // and the only mutable state besides the colorResolving stack that detects
-// circular color references.
+// circular color references and the hideResolving stack that ends a hiding
+// cycle in an unvalidated style.
 type resolver struct {
 	style          *style.Style
 	options        *options
 	rng            *prng.Prng
 	colorResolving []string
+	hideResolving  []string
 	result         map[string]any
 	order          []string
 	tags           *tagFilter
@@ -75,6 +78,96 @@ func (r *resolver) idRandomization() bool {
 	return v
 }
 
+// animation returns the global animation switch, recorded under `animation`,
+// default false. Deliberately without PRNG involvement: whether an avatar
+// animates must not depend on the seed.
+func (r *resolver) animation() bool {
+	v := false
+	if p := r.options.animation(); p != nil {
+		v = *p
+	}
+	r.record("animation", v)
+	return v
+}
+
+// animationPlays reports whether one timeline plays. A named timeline follows
+// its ${name}Animation switch when the user set one, recorded under that key,
+// and the global switch otherwise. Unnamed timelines (name is "") always
+// follow the global switch. The switch is read only when asked for, so a name
+// the style does not carry leaves nothing in the snapshot.
+func (r *resolver) animationPlays(name string) bool {
+	if name == "" {
+		return r.animation()
+	}
+
+	v, ok := r.options.animationFor(name)
+	if !ok {
+		return r.animation()
+	}
+
+	r.record(name+"Animation", v)
+	return v
+}
+
+func (r *resolver) animationSpeed() float64 {
+	return r.floatOpt("animationSpeed", r.options.animationSpeed(), 1)
+}
+
+// animationSpeedFor returns the speed factor of one timeline. A named
+// timeline plays at its ${name}AnimationSpeed option when the user set one,
+// drawn under that key, and at the global factor otherwise. Unnamed timelines
+// (name is "") always follow the global factor. The option is resolved only
+// when asked for, so a name the style does not carry leaves nothing in the
+// snapshot.
+func (r *resolver) animationSpeedFor(name string) float64 {
+	if name == "" {
+		return r.animationSpeed()
+	}
+
+	rng := r.options.animationSpeedFor(name)
+	if rng == nil {
+		return r.animationSpeed()
+	}
+
+	return r.floatOpt(name+"AnimationSpeed", rng, 1)
+}
+
+// animationDelay returns the start offset in seconds shared by every
+// timeline, drawn under `animationDelay`, default 0.
+func (r *resolver) animationDelay() float64 {
+	return r.floatOpt("animationDelay", r.options.animationDelay(), 0)
+}
+
+// animationDelayFor returns the start offset of one timeline. A named
+// timeline uses its ${name}AnimationDelay option when the user set one, drawn
+// under that key, and the global offset otherwise. Unnamed timelines (name is
+// "") always follow the global offset. Mirrors animationSpeedFor.
+func (r *resolver) animationDelayFor(name string) float64 {
+	if name == "" {
+		return r.animationDelay()
+	}
+
+	rng := r.options.animationDelayFor(name)
+	if rng == nil {
+		return r.animationDelay()
+	}
+
+	return r.floatOpt(name+"AnimationDelay", rng, 0)
+}
+
+// animationRespectReducedMotion reports whether the animation CSS sits inside
+// a `prefers-reduced-motion` media query, recorded under
+// `animationRespectReducedMotion`, default true. Renderers that ignore media queries need it off, and the app
+// then decides about `animation` from the system setting.
+func (r *resolver) animationRespectReducedMotion() bool {
+	v := true
+	if p := r.options.animationRespectReducedMotion(); p != nil {
+		v = *p
+	}
+	r.record("animationRespectReducedMotion", v)
+	return v
+}
+
 func (r *resolver) title() (string, bool) {
 	s, ok := r.options.title()
 	if ok {
@@ -121,8 +214,16 @@ func (r *resolver) translateX() float64 { return r.floatOpt("translateX", r.opti
 func (r *resolver) translateY() float64 { return r.floatOpt("translateY", r.options.translateY(), 0) }
 
 // variant selects a variant for the given component, or ("", false) when the
-// component is unknown or rolled invisible.
+// component is unknown, hidden by another component's variant, or rolled
+// invisible. Memoized like the JS #memo: hiding resolves a component early, so
+// a pick already made this pass is returned from the snapshot, which keeps
+// repeated calls from drifting even where the hiding guard cut a cycle short.
 func (r *resolver) variant(name string) (string, bool) {
+	if cached, ok := r.result[name+"Variant"]; ok {
+		v, isString := cached.(string)
+		return v, isString
+	}
+
 	v, ok := r.resolveVariant(name)
 	if ok {
 		r.record(name+"Variant", v)
@@ -137,7 +238,7 @@ func (r *resolver) resolveVariant(name string) (string, bool) {
 	if !ok {
 		return "", false
 	}
-	if !r.isVisible(name, comp) {
+	if r.isHidden(name) || !r.isVisible(name, comp) {
 		return "", false
 	}
 
@@ -431,22 +532,46 @@ func (r *resolver) probability(comp *style.Component) float64 {
 	return comp.Probability()
 }
 
+// isHidden reports whether a variant picked for another component hides this
+// one. It wins over the ${name}Probability and ${name}Variant options. The PRNG
+// draws by key, so resolving the hiding component early changes none of its
+// picks, and a hidden component draws nothing.
+//
+// The validator rules out chains, so for a valid style this looks one step
+// ahead. An unvalidated style may carry a cycle: a component met again on the
+// way counts as not hidden, so the cycle ends instead of recursing.
+func (r *resolver) isHidden(name string) bool {
+	if slices.Contains(r.hideResolving, name) {
+		return false
+	}
+
+	r.hideResolving = append(r.hideResolving, name)
+	defer func() { r.hideResolving = r.hideResolving[:len(r.hideResolving)-1] }()
+
+	for _, hider := range r.style.HidersOf(name) {
+		if variant, ok := r.variant(hider.Component); ok && hider.HidesWith(variant) {
+			return true
+		}
+	}
+
+	return false
+}
+
 func (r *resolver) isVisible(name string, comp *style.Component) bool {
 	return r.rng.Bool(name+"Probability", r.probability(comp))
 }
 
 // resolveColor resolves a named color to its final stop list, applying
-// contrast sorting and notEqualTo filtering from the style definition.
-// Circular references between colors (e.g. a.contrastTo = b, b.contrastTo = a)
+// contrast sorting and the notEqualTo and minContrast filters from the style
+// definition. Circular references between colors (e.g. a.contrastTo = b, b.contrastTo = a)
 // are detected via the colorResolving stack and reported as a
 // CircularColorReferenceError.
 //
-// A user-set ${name}ColorOrder: "fixed" pins user-supplied colors to their
-// verbatim order: the shuffle and the contrast sort are skipped (notEqualTo
-// filtering still applies), and the gradient stop count defaults to the number
-// of supplied colors instead of 2. A style palette carries no order contract,
-// so with "fixed" it is still deduplicated, code-point sorted, and contrast
-// sorted; only the shuffle is skipped.
+// A user-set ${name}ColorOrder: "fixed" pins the candidates to their given
+// order, whether they come from the ${name}Color option or from the style's
+// palette: the shuffle and the contrast sort are skipped (the notEqualTo and
+// minContrast filters still apply), and the gradient stop count defaults to the
+// number of candidates instead of 2.
 func (r *resolver) resolveColor(name string) ([]string, error) {
 	styleColor, hasStyleColor := r.style.Colors()[name]
 
@@ -464,19 +589,18 @@ func (r *resolver) resolveColor(name string) ([]string, error) {
 	}
 
 	fixed := r.colorOrder(name) == style.ColorOrderFixed
-	verbatim := hasUserColors && fixed
 	fill := r.colorFill(name)
 	stops := 1
 	if fill != "solid" {
 		fallback := 2
-		if verbatim {
+		if fixed {
 			fallback = len(candidates)
 		}
 		stops = r.colorFillStops(name, fallback)
 	}
 
 	if !hasStyleColor {
-		return takeN(r.orderColors(name, candidates, fixed, verbatim), stops), nil
+		return takeN(r.orderColors(name, candidates, fixed), stops), nil
 	}
 
 	// Detect circular references (e.g. a.contrastTo = b, b.contrastTo = a).
@@ -488,59 +612,33 @@ func (r *resolver) resolveColor(name string) ([]string, error) {
 	}
 
 	r.colorResolving = append(r.colorResolving, name)
-	err := r.applyColorConstraints(styleColor, &candidates, verbatim)
+	ordered, err := r.applyColorConstraints(name, styleColor, candidates, fixed)
 	r.colorResolving = r.colorResolving[:len(r.colorResolving)-1]
 	if err != nil {
 		return nil, err
-	}
-
-	// Skip the shuffle when sorted by contrast, to preserve that ordering.
-	ordered := candidates
-	if styleColor.ContrastTo == "" {
-		ordered = r.orderColors(name, candidates, fixed, verbatim)
 	}
 
 	return takeN(ordered, stops), nil
 }
 
 // orderColors applies ${name}ColorOrder to the candidate list. "random"
-// shuffles via the PRNG. "fixed" skips the shuffle: user-supplied colors
-// (verbatim) keep exactly the given order, while a style palette is still
-// deduplicated and sorted by UTF-16 code units, matching the canonicalization
-// the shuffle applies before drawing. The candidates are normalized hex
-// strings, so Go's byte order equals the UTF-16 code unit order here.
-func (r *resolver) orderColors(name string, candidates []string, fixed, verbatim bool) []string {
-	if !fixed {
-		return r.rng.Shuffle(name+"Color", candidates)
-	}
-
-	if verbatim {
+// shuffles via the PRNG, "fixed" keeps the candidates as given, duplicates
+// included.
+func (r *resolver) orderColors(name string, candidates []string, fixed bool) []string {
+	if fixed {
 		return candidates
 	}
-
-	// Deprecated: DiceBear 11 will take the palette in its definition order
-	// here, the same verbatim rule as user-supplied colors, and drop this
-	// sort (see CHANGELOG.md, "Deprecated").
-	seen := make(map[string]struct{}, len(candidates))
-	unique := make([]string, 0, len(candidates))
-	for _, c := range candidates {
-		if _, ok := seen[c]; !ok {
-			seen[c] = struct{}{}
-			unique = append(unique, c)
-		}
-	}
-	sort.Strings(unique)
-	return unique
+	return r.rng.Shuffle(name+"Color", candidates)
 }
 
-func (r *resolver) applyColorConstraints(styleColor style.ColorDef, candidates *[]string, verbatim bool) error {
-	if styleColor.ContrastTo != "" && !verbatim {
+func (r *resolver) applyColorConstraints(name string, styleColor style.ColorDef, candidates []string, fixed bool) ([]string, error) {
+	if styleColor.ContrastTo != "" && !fixed {
 		refColors, err := r.color(styleColor.ContrastTo)
 		if err != nil {
-			return err
+			return nil, err
 		}
 		if len(refColors) > 0 {
-			*candidates = color.SortByContrast(*candidates, refColors[0])
+			candidates = color.SortByContrast(candidates, refColors[0])
 		}
 	}
 
@@ -549,14 +647,52 @@ func (r *resolver) applyColorConstraints(styleColor style.ColorDef, candidates *
 		for _, ref := range styleColor.NotEqualTo {
 			cols, err := r.color(ref)
 			if err != nil {
-				return err
+				return nil, err
 			}
 			excluded = append(excluded, cols...)
 		}
-		*candidates = color.FilterNotEqualTo(*candidates, excluded)
+		candidates = color.FilterNotEqualTo(candidates, excluded)
 	}
 
-	return nil
+	// Skip the shuffle when sorted by contrast, to preserve that ordering.
+	ordered := candidates
+	if styleColor.ContrastTo == "" {
+		ordered = r.orderColors(name, candidates, fixed)
+	}
+
+	// Filtered after the shuffle, so that a color only changes where it broke
+	// the rule: a shorter list would be shuffled differently.
+	references, err := r.minContrastReferences(styleColor.MinContrast)
+	if err != nil {
+		return nil, err
+	}
+
+	return color.FilterMinContrast(ordered, references), nil
+}
+
+// minContrastReferences resolves the colors a minContrast object refers to and
+// pairs every stop with the minimum of its group. The names are resolved in
+// sorted order, so the same circular reference is reported every time and in
+// every port.
+func (r *resolver) minContrastReferences(minContrast map[string]float64) ([]color.MinContrast, error) {
+	names := make([]string, 0, len(minContrast))
+	for name := range minContrast {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+
+	var references []color.MinContrast
+	for _, name := range names {
+		cols, err := r.color(name)
+		if err != nil {
+			return nil, err
+		}
+		for _, c := range cols {
+			references = append(references, color.MinContrast{Color: c, Ratio: minContrast[name]})
+		}
+	}
+
+	return references, nil
 }
 
 func (r *resolver) colorFillStops(name string, fallback int) int {
